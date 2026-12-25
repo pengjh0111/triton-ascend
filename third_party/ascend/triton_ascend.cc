@@ -32,6 +32,8 @@
 #include "ascend/include/TritonToLinalg/Passes.h"
 #include "ascend/include/TritonToLinalg/TLAToLinalgPass.h"
 #include "ascend/include/TritonToStructured/Passes.h"
+#include "ascend/include/TritonToTensorView/Passes.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "ascend/include/TritonToUnstructure/Passes.h"
 
 #include "ascend/include/DynamicCVPipeline/AnalyzeDataFlow.h"
@@ -228,6 +230,9 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createAutoBlockifyPass(opts));
   });
 
+  m.def("add_recognize_tensor_view", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createRecognizeTensorViewPass());
+  });
   m.def("add_triton_to_structure",
         [](mlir::PassManager &pm, bool enableMaskFallbackConversion,
            bool optimizeDynamicOffset, bool compileOn91095,
@@ -699,7 +704,7 @@ void init_triton_ascend(py::module &&m) {
 
   m.def("load_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;
-    registry.insert<mlir::triton::ascend::TritonAscendDialect>();
+    registry.insert<mlir::tv::TensorViewDialect, mlir::triton::ascend::TritonAscendDialect>();
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });

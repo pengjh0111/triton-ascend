@@ -141,6 +141,7 @@ add_triton_plugin(TritonAscend
   MLIRParser
   TritonToGraph
   TritonToLinalg
+  TritonToTensorView
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
   MLIRAVEDialect

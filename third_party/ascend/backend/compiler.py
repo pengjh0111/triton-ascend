@@ -590,6 +590,12 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
 
+        # Match normalized TTIR while pointer arithmetic and masks are intact.
+        if (getattr(opt, "enable_tensor_view", True) and compile_mode != "simt_only"
+                and getattr(opt, "block_batching_factor", 1) == 1 and distributed is None):
+            ascend.passes.ttir.add_recognize_tensor_view(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
@@ -1639,6 +1645,7 @@ class NPUOptions:
     # For example, a value of 101 is interpreted as 0000101.
     # If left as 0, bishengir-compile sets this to 900101
     simt_optimization_mode: int = 0000000
+    enable_tensor_view: bool = True
     # Canonical modes: SIMD (D), SIMD with template-SIMT (P), and pure-SIMT
     # (T). ``unstructured_in_simt`` is an equivalent P spelling.
     compile_mode: str = "simd_simt_template"
