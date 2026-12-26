@@ -23,6 +23,7 @@
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -60,7 +61,12 @@ struct has_getBase<T, std::void_t<decltype(std::declval<T>().getBase())>>
     : std::true_type {};
 
 template <typename OpTy> static Value extractPointer(OpTy op) {
-  if constexpr (has_getPtr<OpTy>::value)
+  // A TV load's destination is the local tile. Follow the view through
+  // the encoding, descriptor and ptr_to_int to the original GM argument.
+  if constexpr (std::is_same_v<OpTy, tv::ViewLoadOp> ||
+                std::is_same_v<OpTy, tv::ViewStoreOp>)
+    return op.getView();
+  else if constexpr (has_getPtr<OpTy>::value)
     return op.getPtr();
   else if constexpr (has_getDst<OpTy>::value)
     return op.getDst();
@@ -148,6 +154,7 @@ void MarkTensorKindPass::runOnOperation() {
   // INPUT tensors
   patterns.add<
       MarkTensorKindPattern<TensorKind::INPUT, triton::LoadOp>,
+      MarkTensorKindPattern<TensorKind::INPUT, tv::ViewLoadOp>,
       MarkTensorKindPattern<TensorKind::INPUT,
                             triton::ascend::IndexSelectSimdOp>,
       MarkTensorKindPattern<TensorKind::INPUT, triton::ascend::GatherOutToUbOp>,
@@ -158,6 +165,7 @@ void MarkTensorKindPass::runOnOperation() {
   // OUTPUT tensors
   patterns.add<
       MarkTensorKindPattern<TensorKind::OUTPUT, triton::StoreOp>,
+      MarkTensorKindPattern<TensorKind::OUTPUT, tv::ViewStoreOp>,
       MarkTensorKindPattern<TensorKind::OUTPUT, triton::ascend::IndexPutOp>,
       MarkTensorKindPattern<TensorKind::OUTPUT,
                             triton::ascend::ScatterUbToOutOp>,
