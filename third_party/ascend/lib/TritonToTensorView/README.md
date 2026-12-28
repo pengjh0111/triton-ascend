@@ -11,6 +11,11 @@ module loaded bypass it.
 | Input | Encoding and proof |
 | --- | --- |
 | Aligned range, grid-stride IV or sum of aligned origins | Partition. Keep the i32 block product, including wrap. A signed upper-only comparison admits negative offsets, so shift the descriptor origin where necessary. |
+| Aligned loop-carried range | A signed unit-step loop must advance by exactly one tile. Reconstruct the scalar origin in i32, including zero iterations on exit. |
+| Byte-backed bool mask | Require the i1 to i8 pointer cast in global memory and the true provenance marker. Preserve byte loads and the marker for nonzero comparisons and integer extensions. |
+| Uniform load | Read one element and broadcast. For an aligned prefix, guard the read with the first lane and restore the original inactive values when provided. |
+| Native i64 subtile | Retain the wide base product. Use a local extent clamped to the tile without forming an overflowing end. Combine independent scalar guards. Split an i32 displacement only with a signed no-wrap proof. |
+| Bounded i64 row gather | With a sign-extended i32 pitch and row bound, keep the complete row predicate and substitute an invalid coordinate before lowering. Require a contiguous column axis. |
 | Windows | Strided. Preserve physical element pitch separately from traversal. Overlap needs an explicit no-wrap proof or widened addition. |
 | Broadcast rows and columns | Reconstruct logical axes across pointer broadcasts. Preserve dynamic pitch when multiplication was widened or declared signed-no-wrap. Check destination separation in either physical order. |
 | Quotient times divisor plus remainder | Recover the dividend only for identical signed operands and the same divisor and pitch. A uniform extra guard selects an empty extent. |
@@ -35,16 +40,17 @@ eligible for motion. Loads, stores and existing computations stay in place.
   rows need either wider arithmetic or a no-wrap proof.
 - An arbitrary mask on dense writes, a loop-carried block pointer with
   unknown updates, or possible write collisions stay on the original path.
-  Atomic reductions and boolean pointer reinterpretations retain their
-  original operations and attributes.
+  Atomic reductions retain their original operations and attributes.
+  Unmarked pointer reinterpretations never receive the bool-specific rewrite.
 
 ## Regression
 
 From a configured Ascend build with the patched `triton-opt` on PATH:
 
 ```sh
-f=third_party/ascend/unittest/Conversion/TensorView/recognize.mlir
-triton-opt "$f" --recognize-tensor-view --canonicalize --cse --verify-each | FileCheck "$f"
+for f in third_party/ascend/unittest/Conversion/TensorView/{recognize,coverage}.mlir; do
+  triton-opt "$f" --recognize-tensor-view --canonicalize --cse --verify-each | FileCheck "$f"
+done
 ```
 
 The tests include a mismatched pitch, an unguarded midpoint, an unproved

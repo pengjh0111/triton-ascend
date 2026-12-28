@@ -17,10 +17,15 @@ struct Axis {
   Value coordinate;
   Value origin;
   Value extraOrigin;
+  Value loopStart;
+  Value loopEnd;
+  bool afterLoop = false;
+  bool localWindow = false;
   SmallVector<Value, 2> advances;
   bool block = false;
   Value dynamicStride;
   Value gate;
+  SmallVector<Value, 2> moreGates;
   bool maskConsumed = false;
   Value limit;
   Value residualMask;
@@ -64,6 +69,24 @@ static bool multipleOf(Value v, int64_t width) {
     auto factor = integer(mul.getRhs());
     return factor && *factor % width == 0;
   }
+  return false;
+}
+
+// Divisibility by a power of two survives modular addition and sign
+// extension. Bound the walk to avoid revisiting large expression DAGs.
+static bool alignedOrigin(Value v, int64_t width, unsigned depth = 4) {
+  if (!llvm::isPowerOf2_64(width))
+    return false;
+  if (multipleOf(v, width))
+    return true;
+  if (!depth)
+    return false;
+  if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+    return ext.getIn().getType().isInteger(32) &&
+           alignedOrigin(ext.getIn(), width, depth - 1);
+  if (auto add = v.getDefiningOp<arith::AddIOp>())
+    return alignedOrigin(add.getLhs(), width, depth - 1) &&
+           alignedOrigin(add.getRhs(), width, depth - 1);
   return false;
 }
 
@@ -289,8 +312,18 @@ static bool matchAxis(Value term, ArrayRef<int64_t> tile,
     if (type.getElementType().isInteger(64)) {
       auto start = axis.origin.getDefiningOp<arith::ExtSIOp>();
       auto lane = lanes.getDefiningOp<arith::ExtSIOp>();
-      if (!start || !lane || !start.getIn().getType().isInteger(32))
-        return false;
+      if (!start || !lane || !start.getIn().getType().isInteger(32)) {
+        // Native i64 block products are common in device helpers. Shift
+        // the base instead of narrowing the product or forming start + B.
+        Value range = lane ? lane.getIn() : lanes;
+        auto r = range.getDefiningOp<MakeRangeOp>();
+        if (axes.size() != 1 || stride != 1 || !r || r.getStart() != 0 ||
+            r.getEnd() != tile[dim] ||
+            (!add.hasNoSignedWrap() && !alignedOrigin(axis.origin, tile[dim])))
+          return false;
+        axis.localWindow = true;
+        return true;
+      }
       axis.origin = start.getIn();
       lanes = lane.getIn();
       widened = true;
@@ -342,7 +375,15 @@ static bool matchAxis(Value term, ArrayRef<int64_t> tile,
            (!dynamicStride && !axis.origin &&
             (tile[dim] - 1) * stride <= INT32_MAX);
   }
-  if (axis.origin || (!widened && !noWrap && stride != 1))
+  // A native i64 row index multiplied by a sign-extended i32 pitch
+  // is exact on the active rows if the row bound is also from i32.
+  // Validate the latter and the mask after matching both axes.
+  auto pitchExt = dynamicStride ? dynamicStride.getDefiningOp<arith::ExtSIOp>()
+                                : arith::ExtSIOp();
+  bool wideRow = axes.size() == 2 && dim == 0 && !store &&
+                 type.getElementType().isInteger(64) && pitchExt &&
+                 pitchExt.getIn().getType().isInteger(32);
+  if (axis.origin || (!widened && !noWrap && stride != 1 && !wideRow))
     return false;
   axis.sparse = true;
   // All other scatters require an injective constant vector.
@@ -367,9 +408,12 @@ static bool matchMask(Value mask, MutableArrayRef<Axis> axes, int dim = -1) {
   if (!mask || (axes.size() == 1 && axes.front().maskConsumed))
     return true;
   // A uniform guard selects an empty window, not a vector of indices.
-  if (axes.size() == 1 && !axes.front().gate) {
+  if (axes.size() == 1) {
     if (Value gate = unsplat(mask)) {
-      axes.front().gate = gate;
+      if (axes.front().gate)
+        axes.front().moreGates.push_back(gate);
+      else
+        axes.front().gate = gate;
       return true;
     }
   }
@@ -429,9 +473,119 @@ static bool matchPadding(Value other, tv::PaddingValue &padding) {
   return value.isZero() && !value.isNegative();
 }
 
+// Recognize a loop-carried aligned range advanced by exactly one tile.
+// Compute the scalar origin in i32, including the zero-trip exit case.
+// Neither extract a vector lane nor introduce a second vector recurrence.
+static bool matchCarriedRange(Value v, Axis &axis, int64_t width) {
+  if (!llvm::isPowerOf2_64(width) || !getElementTypeOrSelf(v).isInteger(32))
+    return false;
+  scf::ForOp loop;
+  unsigned pos;
+  bool exit = false;
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (!arg.getArgNumber())
+      return false;
+    loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    pos = arg.getArgNumber() - 1;
+  } else if ((loop = v.getDefiningOp<scf::ForOp>())) {
+    pos = cast<OpResult>(v).getResultNumber();
+    exit = true;
+  } else {
+    return false;
+  }
+  if (!loop || loop->hasAttr("unsignedCmp") ||
+      !loop.getLowerBound().getType().isInteger(32) ||
+      integer(loop.getStep()) != 1)
+    return false;
+  auto next = loop.getBody()
+                  ->getTerminator()
+                  ->getOperand(pos)
+                  .getDefiningOp<arith::AddIOp>();
+  auto init = loop.getInitArgs()[pos].getDefiningOp<arith::AddIOp>();
+  if (!next || !init || next.getLhs() != loop.getRegionIterArgs()[pos] ||
+      integer(next.getRhs()) != width)
+    return false;
+  auto lanes = init.getRhs().getDefiningOp<MakeRangeOp>();
+  Value origin = unsplat(init.getLhs());
+  if (!origin || !multipleOf(origin, width) || !lanes ||
+      lanes.getStart() != 0 || lanes.getEnd() != width)
+    return false;
+  axis.origin = origin;
+  axis.coordinate = v;
+  axis.step = width;
+  axis.loopStart = loop.getLowerBound();
+  axis.loopEnd = exit ? loop.getUpperBound() : loop.getInductionVar();
+  axis.afterLoop = exit;
+  return true;
+}
+
+// A byte-backed bool pointer has byte addressing. Preserve the provenance
+// marker for legalization and keep all comparisons and extensions intact.
+static bool matchBoolBytes(LoadOp load, Value &ptr) {
+  auto tag = load->getAttrOfType<BoolAttr>("was_bool_to_int8");
+  if (!tag || !tag.getValue() ||
+      load->getDiscardableAttrDictionary().size() != 1 ||
+      !getElementTypeOrSelf(load.getType()).isInteger(8))
+    return false;
+  Value raw = unsplat(ptr);
+  auto castOp = (raw ? raw : ptr).getDefiningOp<BitcastOp>();
+  if (!castOp)
+    return false;
+  auto from =
+      dyn_cast<PointerType>(getElementTypeOrSelf(castOp.getSrc().getType()));
+  auto to = dyn_cast<PointerType>(getElementTypeOrSelf(castOp.getType()));
+  if (!from || !to || from.getAddressSpace() != 1 ||
+      to.getAddressSpace() != 1 || !from.getPointeeType().isInteger(1) ||
+      !to.getPointeeType().isInteger(8))
+    return false;
+  for (auto *user : load->getUsers()) {
+    if (isa<arith::ExtSIOp, arith::ExtUIOp>(user))
+      continue;
+    auto cmp = dyn_cast<arith::CmpIOp>(user);
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ne ||
+        cmp.getLhs() != load.getResult() || integer(cmp.getRhs()) != 0)
+      return false;
+  }
+  ptr = raw ? ptr : castOp.getSrc();
+  return true;
+}
+
 struct Tile {
   Value base;
   Value baseOffset;
+  bool uniformRead = false;
+  Value prefixStart;
+  Value prefixLimit;
+
+  // A splatted address under a prefix mask needs exactly one read if any
+  // lane is active. An aligned power-of-two tile cannot wrap within the tile.
+  bool matchUniformRead(Value ptr, Value mask, int64_t width) {
+    Value root = unsplat(ptr);
+    if (!root || cast<PointerType>(root.getType()).getAddressSpace() != 1)
+      return false;
+    if (mask && !unsplat(mask)) {
+      auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+          !getElementTypeOrSelf(cmp.getLhs()).isInteger(32) ||
+          !llvm::isPowerOf2_64(width))
+        return false;
+      auto add = cmp.getLhs().getDefiningOp<arith::AddIOp>();
+      if (!add)
+        return false;
+      auto range = add.getRhs().getDefiningOp<MakeRangeOp>();
+      prefixStart = unsplat(add.getLhs());
+      prefixLimit = unsplat(cmp.getRhs());
+      if (!prefixStart || !prefixLimit || !multipleOf(prefixStart, width) ||
+          !range || range.getStart() != 0 || range.getEnd() != width)
+        return false;
+    } else if (mask) {
+      axes.front().gate = unsplat(mask);
+    }
+    base = root;
+    axes.front().step = 1;
+    uniformRead = true;
+    return true;
+  }
   SmallVector<Axis, 2> axes;
   tv::PaddingValue padding = tv::PaddingValue::ZERO;
 
@@ -529,8 +683,7 @@ struct Tile {
     constexpr bool store = std::is_same_v<Op, StoreOp>;
     if (!data || data.getEncoding() || !data.hasStaticShape() ||
         data.getRank() < 1 || op.getCache() != CacheModifier::NONE ||
-        op.getEvict() != EvictionPolicy::NORMAL ||
-        !op->getDiscardableAttrDictionary().empty())
+        op.getEvict() != EvictionPolicy::NORMAL)
       return false;
     if constexpr (!store)
       if (op.getIsVolatile() || !matchPadding(op.getOther(), padding))
@@ -546,6 +699,12 @@ struct Tile {
     axes.resize(data.getRank());
     auto tile = data.getShape();
     Value ptr = op.getPtr();
+    if (!op->getDiscardableAttrDictionary().empty()) {
+      if constexpr (store)
+        return false;
+      else if (!matchBoolBytes(op, ptr))
+        return false;
+    }
     if (isa<PointerType>(ptr.getType()))
       return matchBlock(op, data);
     if (axes.size() > 2 || !op.getBoundaryCheck().empty())
@@ -553,17 +712,57 @@ struct Tile {
     if constexpr (!store)
       if (op.getPadding())
         return false;
+    if constexpr (!store)
+      if (axes.size() == 1 && unsplat(ptr))
+        return matchUniformRead(ptr, op.getMask(), tile.front());
     while (auto add = ptr.template getDefiningOp<AddPtrOp>()) {
       Value offset = recoverLinear(add.getOffset());
+      if (axes.size() == 1 && !axes[0].coordinate &&
+          matchCarriedRange(offset, axes[0], tile[0])) {
+        ptr = add.getPtr();
+        continue;
+      }
+      // A uniform bias can shift the base when the vector addition cannot
+      // wrap before pointer extension. Match the original, local tail mask.
+      if (auto sum = offset.getDefiningOp<arith::AddIOp>();
+          axes.size() == 1 && sum && !baseOffset && sum.hasNoSignedWrap()) {
+        for (unsigned i : {0u, 1u}) {
+          Value shift = unsplat(sum->getOperand(i));
+          Value rest = sum->getOperand(1 - i);
+          if (shift && rest.getDefiningOp<arith::AddIOp>() &&
+              !multipleOf(shift, tile[0]) &&
+              (shift.getType().isInteger(32) ||
+               shift.getType().isInteger(64))) {
+            baseOffset = shift;
+            offset = rest;
+            break;
+          }
+        }
+      }
+      bool matchedLocal = false;
       // Factor a uniform i64 offset out of an existing vector add. This
       // preserves modulo-64 address arithmetic and avoids rebuilding a
       // vector of global indices for each block of a compaction scan.
       if (auto plus = offset.getDefiningOp<arith::AddIOp>();
-          axes.size() == 1 && plus &&
+          axes.size() == 1 && !baseOffset && plus &&
           getElementTypeOrSelf(offset).isInteger(64)) {
         for (unsigned i : {0u, 1u}) {
           Value shift = unsplat(plus->getOperand(i));
           auto wide = plus->getOperand(1 - i).getDefiningOp<arith::ExtSIOp>();
+          // An i64 row displacement and a local masked range share the
+          // pointer width. Keep the predicate on the original local range.
+          Value local = plus->getOperand(1 - i);
+          if (shift && local.getDefiningOp<arith::AddIOp>() &&
+              !axes.front().coordinate) {
+            SmallVector<Axis, 1> candidate(1);
+            if (matchAxis(local, tile, candidate, store, op.getMask()) &&
+                candidate[0].localWindow) {
+              baseOffset = shift;
+              axes.front() = std::move(candidate.front());
+              matchedLocal = true;
+              break;
+            }
+          }
           if (shift && wide && wide.getIn().getDefiningOp<arith::SubIOp>()) {
             baseOffset = shift;
             offset = wide.getIn();
@@ -586,7 +785,8 @@ struct Tile {
                    INT32_MAX))
             return false;
         }
-      } else if (!matchAxis(offset, tile, axes, store, op.getMask()))
+      } else if (!matchedLocal &&
+                 !matchAxis(offset, tile, axes, store, op.getMask()))
         return false;
       ptr = add.getPtr();
       if (auto broadcast = ptr.template getDefiningOp<BroadcastOp>())
@@ -601,16 +801,35 @@ struct Tile {
     for (auto [axis, width] : llvm::zip(axes, tile)) {
       if (!axis.coordinate)
         return false;
+      if (axis.localWindow && axis.lowerBound &&
+          !alignedOrigin(axis.origin, axis.step))
+        return false;
       if (axis.sparse &&
           (!axis.lowerBound || (!axis.limit && !axis.sparseExtent)))
         return false;
       sparse |= axis.sparse;
       strided |= axis.step != width;
     }
-    if (axes.size() == 2 && llvm::any_of(axes, [](const Axis &axis) {
-          return getElementTypeOrSelf(axis.coordinate).isInteger(64);
-        }))
-      return false;
+    if (axes.size() == 2) {
+      if (getElementTypeOrSelf(axes[1].coordinate).isInteger(64))
+        return false;
+      Axis &row = axes[0];
+      if (getElementTypeOrSelf(row.coordinate).isInteger(64)) {
+        if (store || !row.sparse || !row.limit || !op.getMask() ||
+            axes[1].sparse || axes[1].stride != 1)
+          return false;
+        auto bound = row.limit.getDefiningOp<arith::ExtSIOp>();
+        int dim = -1;
+        Value validRows = project(op.getMask(), dim);
+        if (!bound || !bound.getIn().getType().isInteger(32) || dim != 0 ||
+            cast<RankedTensorType>(validRows.getType()).getRank() != 1)
+          return false;
+        // Keep the entire row predicate, including the tail of the index
+        // stream. Reject element-wise masks and never form a Cartesian
+        // product of correlated row and column coordinates.
+        row.residualMask = validRows;
+      }
+    }
     // Sparse lowering computes end = index + 1. Filter invalid i64
     // coordinates before that addition, including INT64_MAX.
     if (sparse && axes.size() == 1 &&
@@ -643,9 +862,14 @@ struct Tile {
     SmallVector<Value> sizes, pitches;
     Value zero = constant(0);
     Value pointer = base;
+    if (prefixStart)
+      axes.front().gate = b.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::slt, prefixStart, prefixLimit);
     if (baseOffset)
       pointer = b.create<AddPtrOp>(loc, base.getType(), base, baseOffset);
     for (auto [dim, axis] : llvm::enumerate(axes)) {
+      for (Value guard : axis.moreGates)
+        axis.gate = b.create<arith::AndIOp>(loc, axis.gate, guard);
       strides.push_back(axis.stride);
       pitches.push_back(axis.dynamicStride ? index(axis.dynamicStride)
                                            : constant(axis.stride));
@@ -667,11 +891,49 @@ struct Tile {
         size = axis.limit ? index(axis.limit) : constant(axis.sparseExtent);
       } else {
         Value origin = axis.origin;
+        if (axis.loopStart) {
+          Value end = axis.loopEnd;
+          if (axis.afterLoop)
+            end = b.create<arith::MaxSIOp>(loc, end, axis.loopStart);
+          Value trips = b.create<arith::SubIOp>(loc, end, axis.loopStart);
+          Value stride = b.create<arith::ConstantIntOp>(loc, axis.step, 32);
+          Value delta = b.create<arith::MulIOp>(loc, trips, stride);
+          origin = b.create<arith::AddIOp>(loc, origin, delta);
+        }
         if (axis.extraOrigin)
           origin = b.create<arith::AddIOp>(loc, origin, axis.extraOrigin);
         Value start = origin ? index(origin) : zero;
         for (Value delta : axis.advances)
           start = b.create<arith::AddIOp>(loc, start, index(delta));
+        if (axis.localWindow) {
+          pointer = b.create<AddPtrOp>(loc, base.getType(), pointer, origin);
+          indices.push_back(zero);
+          Value width = constant(tile[dim]);
+          size = width;
+          if (axis.limit) {
+            Value end = index(axis.limit);
+            // Subtraction may wrap in signed arithmetic. Only positive
+            // mathematical distances are used, clamped as unsigned.
+            Value count = b.create<arith::SubIOp>(loc, end, start);
+            Value inside = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::sgt, end, start);
+            Value shortTail = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::ult, count, width);
+            count = b.create<arith::SelectOp>(loc, shortTail, count, width);
+            size = b.create<arith::SelectOp>(loc, inside, count, zero);
+          }
+          if (axis.lowerBound) {
+            // A negative tile may straddle zero unless its base is aligned.
+            Value valid = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::sge, start, zero);
+            size = b.create<arith::SelectOp>(loc, valid, size, zero);
+          }
+          if (axis.gate)
+            size = b.create<arith::SelectOp>(loc, axis.gate, size, zero);
+          shape.push_back(ShapedType::kDynamic);
+          sizes.push_back(size);
+          continue;
+        }
         // Unchecked block dimensions move the base directly. A negative
         // offset on such an axis is a valid relative address, not padding.
         if (axis.block && !axis.lowerBound) {
@@ -757,6 +1019,9 @@ struct RecognizeTensorViewPass
     Location loc = op.getLoc();
     SmallVector<Value> indices;
     Operation *prev = op->getPrevNode();
+    RankedTensorType original = data;
+    if (tile.uniformRead)
+      data = RankedTensorType::get({1}, data.getElementType());
     Value view = tile.build(b, loc, data, indices);
     // Only move newly emitted, non-trapping scalar/descriptor calculations.
     // In particular, keep gathers, scans, vector masks and all existing
@@ -785,6 +1050,14 @@ struct RecognizeTensorViewPass
                                              data.getElementType());
       Value result =
           b.create<tv::ViewLoadOp>(loc, data, view, init, indices).getResult();
+      if (auto marker = op->getAttr("was_bool_to_int8"))
+        result.getDefiningOp()->setAttr("was_bool_to_int8", marker);
+      if (tile.uniformRead && original != data) {
+        result = b.create<BroadcastOp>(loc, original, result);
+        if (tile.prefixStart && op.getOther())
+          result = b.create<arith::SelectOp>(loc, op.getMask(), result,
+                                             op.getOther());
+      }
       op.getResult().replaceAllUsesWith(result);
     } else {
       b.create<tv::ViewStoreOp>(loc, view, op.getValue(), indices);
