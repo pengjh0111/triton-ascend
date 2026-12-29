@@ -28,6 +28,7 @@ struct Axis {
   SmallVector<Value, 2> moreGates;
   bool maskConsumed = false;
   Value limit;
+  Value columns;
   Value residualMask;
   int64_t step = 0;
   int64_t stride = 1;
@@ -198,6 +199,110 @@ static Value recoverLinear(Value v) {
   return v;
 }
 
+// Use the original index and mask. Only conjunctions imply that a lane
+// participating in the load has satisfied all the bounds below.
+static bool nonnegative(Value v) {
+  if (auto n = integer(v))
+    return *n >= 0;
+  if (v.getDefiningOp<arith::ExtUIOp>())
+    return true;
+  if (auto max = v.getDefiningOp<arith::MaxSIOp>())
+    return integer(max.getLhs()).value_or(-1) >= 0 ||
+           integer(max.getRhs()).value_or(-1) >= 0;
+  return false;
+}
+
+static Value boundedBy(Value index, Value mask) {
+  bool lower = nonnegative(index);
+  Value upper;
+  SmallVector<Value> work{mask};
+  // A bounded walk may decline a deep expression but cannot infer a fact
+  // from a disjunction or from a predicate on a different SSA index.
+  for (unsigned budget = 24; budget && !work.empty(); --budget) {
+    Value v = work.pop_back_val();
+    if (auto both = v.getDefiningOp<arith::AndIOp>()) {
+      work.push_back(both.getLhs());
+      work.push_back(both.getRhs());
+      continue;
+    }
+    auto cmp = v.getDefiningOp<arith::CmpIOp>();
+    if (!cmp)
+      continue;
+    auto pred = cmp.getPredicate();
+    Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+    if (rhs == index) {
+      std::swap(lhs, rhs);
+      using P = arith::CmpIPredicate;
+      switch (pred) {
+      case P::sle:
+        pred = P::sge;
+        break;
+      case P::slt:
+        pred = P::sgt;
+        break;
+      case P::sgt:
+        pred = P::slt;
+        break;
+      case P::ugt:
+        pred = P::ult;
+        break;
+      default:
+        continue;
+      }
+    }
+    if (lhs != index)
+      continue;
+    using P = arith::CmpIPredicate;
+    if ((pred == P::sge && integer(rhs).value_or(-1) >= 0) ||
+        (pred == P::sgt && integer(rhs).value_or(-2) >= -1))
+      lower = true;
+    Value bound = unsplat(rhs);
+    if (!bound && integer(rhs))
+      bound = rhs;
+    if (!bound)
+      continue;
+    if (pred == P::slt)
+      upper = bound;
+    if (pred == P::ult && nonnegative(bound))
+      return bound;
+  }
+  return lower ? upper : Value();
+}
+
+// A paired row/column lookup is one flat gather, never a Cartesian product.
+// Both dynamic bounds originate in signed i32 and are widened independently,
+// so a nonempty logical rectangle fits in signed i64, including the last lane.
+static bool matchFlatGather(Value term, Value mask, Axis &axis) {
+  auto sum = term.getDefiningOp<arith::AddIOp>();
+  if (!sum || !getElementTypeOrSelf(term).isInteger(64))
+    return false;
+  for (unsigned i : {0u, 1u}) {
+    auto product = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+    if (!product)
+      continue;
+    Value columns = boundedBy(sum->getOperand(1 - i), mask);
+    if (!columns)
+      continue;
+    auto fromI32 = [](Value bound) {
+      auto ext = bound.getDefiningOp<arith::ExtSIOp>();
+      return ext && ext.getIn().getType().isInteger(32);
+    };
+    if (!fromI32(columns))
+      continue;
+    for (unsigned j : {0u, 1u}) {
+      if (unsplat(product->getOperand(j)) != columns)
+        continue;
+      Value rows = boundedBy(product->getOperand(1 - j), mask);
+      if (rows && fromI32(rows)) {
+        axis.limit = rows;
+        axis.columns = columns;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool matchAxis(Value term, ArrayRef<int64_t> tile,
                       MutableArrayRef<Axis> axes, bool store, Value mask) {
   int dim = tile.size() == 1 ? 0 : -1;
@@ -241,6 +346,12 @@ static bool matchAxis(Value term, ArrayRef<int64_t> tile,
   if (axes.size() == 1 && stride == 1 && mask &&
       (matchCompaction(term, mask, axis, tile[dim]) ||
        (!store && matchMidpoint(term, mask, axis)))) {
+    axis.sparse = axis.lowerBound = axis.maskConsumed = true;
+    axis.residualMask = mask;
+    return true;
+  }
+  if (!store && axes.size() == 1 && stride == 1 && mask &&
+      matchFlatGather(term, mask, axis)) {
     axis.sparse = axis.lowerBound = axis.maskConsumed = true;
     axis.residualMask = mask;
     return true;
@@ -793,8 +904,26 @@ struct Tile {
         ptr = broadcast.getSrc();
     }
     base = unsplat(ptr);
-    if (!base || cast<PointerType>(base.getType()).getAddressSpace() != 1 ||
-        !matchMask(op.getMask(), axes))
+    if (!base || cast<PointerType>(base.getType()).getAddressSpace() != 1)
+      return false;
+    bool matched = matchMask(op.getMask(), axes);
+    // Prefer the original decomposition when it already captures all
+    // predicates. Only the fallback needs to carry the entire conjunction.
+    if (!store && axes.size() == 1 && axes[0].sparse && op.getMask() &&
+        axes[0].stride == 1 && !axes[0].maskConsumed &&
+        (!matched || !axes[0].lowerBound ||
+         (!axes[0].limit && !axes[0].sparseExtent))) {
+      Axis &axis = axes[0];
+      if (Value bound = boundedBy(axis.coordinate, op.getMask())) {
+        axis.limit = bound;
+        axis.lowerBound = true;
+        axis.gate = {};
+        axis.moreGates.clear();
+        axis.residualMask = op.getMask();
+        matched = true;
+      }
+    }
+    if (!matched)
       return false;
     bool sparse = false;
     bool strided = false;
@@ -889,6 +1018,11 @@ struct Tile {
         }
         indices.push_back(coordinates);
         size = axis.limit ? index(axis.limit) : constant(axis.sparseExtent);
+        if (axis.columns) {
+          Value rows = b.create<arith::MaxSIOp>(loc, size, zero);
+          Value cols = b.create<arith::MaxSIOp>(loc, index(axis.columns), zero);
+          size = b.create<arith::MulIOp>(loc, rows, cols);
+        }
       } else {
         Value origin = axis.origin;
         if (axis.loopStart) {

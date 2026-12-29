@@ -21,6 +21,8 @@ module loaded bypass it.
 | Quotient times divisor plus remainder | Recover the dividend only for identical signed operands and the same divisor and pitch. A uniform extra guard selects an empty extent. |
 | `make_tensor_ptr` and direct `advance` chains | Preserve logical shape/stride ordering. Sign-extend each advance before addition. Clip only checked dimensions, offset the base for unchecked dimensions, preserve zero or floating NaN padding. Reject writes without a disjoint layout proof. |
 | Explicitly bounded index vectors | Gather on the existing coordinates. Preserve sparse row predicates without expanding the index across columns. Keep paired per-lane coordinates out of Cartesian views. |
+| Mask-derived gather bounds | Follow conjunctions on the same SSA index, including reversed comparisons. A nonnegative clamp can prove the lower bound. An unsigned comparison needs a nonnegative upper bound in signed index space. Preserve unrelated mask terms. |
+| Paired row and column indices | Keep the original flat i64 coordinate. Require independent lower and upper proofs on both coordinates, i32-derived bounds and a physical pitch identical to the column bound. A paired gather does not authorize a scatter. |
 | Inclusive sum of bits minus one | Active lanes with their bit set have distinct in-range indices. Reuse the scan, fold uniform i64 block offsets into the base, and use the complete mask to invalidate inactive indices. |
 | Binary search | Recognize `lo + (hi - lo) / 2` only for initially zero low, a uniform upper bound and guarded updates that preserve or narrow both bounds. Require the same active predicate on the read. |
 | Unsigned remainder, bit mask, XOR or rotation | Bounded reads. Writes require a proved permutation, an injective constant vector or the active prefix-sum proof above. |
@@ -48,7 +50,7 @@ eligible for motion. Loads, stores and existing computations stay in place.
 From a configured Ascend build with the patched `triton-opt` on PATH:
 
 ```sh
-for f in third_party/ascend/unittest/Conversion/TensorView/{recognize,coverage}.mlir; do
+for f in third_party/ascend/unittest/Conversion/TensorView/{recognize,coverage,bounded-gather}.mlir; do
   triton-opt "$f" --recognize-tensor-view --canonicalize --cse --verify-each | FileCheck "$f"
 done
 ```
