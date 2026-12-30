@@ -107,10 +107,22 @@ static bool requiresMask(Value mask, Value pred) {
 // increasing on active lanes. Keep the original scan and the entire mask.
 static bool matchCompaction(Value index, Value mask, Axis &axis,
                             int64_t width) {
-  auto sub = index.getDefiningOp<arith::SubIOp>();
-  if (!sub || integer(sub.getRhs()) != 1)
+  // Preserve the existing coordinate SSA value. Canonicalization may use
+  // either subtraction or a commuted addition of the constant -1.
+  Value prefix;
+  if (auto sub = index.getDefiningOp<arith::SubIOp>()) {
+    if (integer(sub.getRhs()) == 1)
+      prefix = sub.getLhs();
+  } else if (auto add = index.getDefiningOp<arith::AddIOp>()) {
+    if (integer(add.getRhs()) == -1)
+      prefix = add.getLhs();
+    else if (integer(add.getLhs()) == -1)
+      prefix = add.getRhs();
+  }
+  if (!prefix || width <= 0 ||
+      (getElementTypeOrSelf(index).isInteger(32) && width > INT32_MAX))
     return false;
-  auto scan = sub.getLhs().getDefiningOp<ScanOp>();
+  auto scan = prefix.getDefiningOp<ScanOp>();
   if (!scan || scan->getNumOperands() != 1 || scan.getAxis() != 0)
     return false;
   auto bits = scan->getOperand(0).getDefiningOp<arith::ExtUIOp>();
@@ -122,8 +134,9 @@ static bool matchCompaction(Value index, Value mask, Axis &axis,
       body.getTerminator()->getNumOperands() != 1)
     return false;
   auto sum = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
-  if (!sum || sum.getLhs() != body.getArgument(0) ||
-      sum.getRhs() != body.getArgument(1))
+  if (!sum || sum.getLhs() == sum.getRhs() ||
+      !llvm::is_contained(body.getArguments(), sum.getLhs()) ||
+      !llvm::is_contained(body.getArguments(), sum.getRhs()))
     return false;
   axis.sparseExtent = width;
   return true;
@@ -1135,6 +1148,29 @@ struct Tile {
   }
 };
 
+// The mixed Cube/Vector pipeline propagates sub-block slices from a dot
+// epilogue to its broadcast inputs before bufferization. A TV partition
+// cannot yet absorb that slice. Keep unmasked unit-stride inputs on the
+// native path so the whole epilogue can still be partitioned.
+static bool feedsDotEpilogue(LoadOp load) {
+  for (Operation *expand : load.getResult().getUsers()) {
+    if (!isa<ExpandDimsOp>(expand))
+      continue;
+    for (Operation *broadcast : expand->getResult(0).getUsers()) {
+      if (!isa<BroadcastOp>(broadcast))
+        continue;
+      for (Operation *user : broadcast->getResult(0).getUsers()) {
+        if (user->hasTrait<OpTrait::Elementwise>() &&
+            llvm::any_of(user->getOperands(), [](Value value) {
+              return value.getDefiningOp<DotOp>() != nullptr;
+            }))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 struct RecognizeTensorViewPass
     : PassWrapper<RecognizeTensorViewPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RecognizeTensorViewPass)
@@ -1149,6 +1185,13 @@ struct RecognizeTensorViewPass
     Tile tile;
     if (!tile.match(op, data))
       return;
+    if constexpr (std::is_same_v<Op, LoadOp>) {
+      if (!op.getMask() && !tile.uniformRead && tile.axes.size() == 1 &&
+          !tile.axes[0].sparse && !tile.axes[0].dynamicStride &&
+          tile.axes[0].stride == 1 && tile.axes[0].step == data.getDimSize(0) &&
+          feedsDotEpilogue(op))
+        return;
+    }
     OpBuilder b(op);
     Location loc = op.getLoc();
     SmallVector<Value> indices;

@@ -297,6 +297,53 @@ tt.func @compact(%p: !tt.ptr<f32>, %bits: tensor<8xi1>, %tail: tensor<8xi1>) {
   tt.return
 }
 
+// CHECK-LABEL: @compact_add
+// CHECK-COUNT-1: "tt.scan"
+// CHECK: arith.select
+// CHECK: tv.make_gather_scatter_view
+// CHECK: tv.view_load
+// CHECK: tv.view_store
+// CHECK: tt.store
+tt.func @compact_add(%p: !tt.ptr<f32>, %bits: tensor<8xi1>, %tail: tensor<8xi1>) {
+  %one = arith.constant dense<-1> : tensor<8xi32>
+  %x = arith.extui %bits : tensor<8xi1> to tensor<8xi32>
+  %s = "tt.scan"(%x) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%a: i32, %b: i32):
+    %sum = arith.addi %b, %a : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<8xi32>) -> tensor<8xi32>
+  %idx = arith.addi %one, %s : tensor<8xi32>
+  %m = arith.andi %bits, %tail : tensor<8xi1>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %idx : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+  %v = tt.load %ptr, %m : tensor<8x!tt.ptr<f32>>
+  tt.store %ptr, %v, %m : tensor<8x!tt.ptr<f32>>
+  tt.store %ptr, %v, %tail : tensor<8x!tt.ptr<f32>>
+  tt.return
+}
+
+// CHECK-LABEL: @wrong_compact_sum
+// CHECK-NOT: tv.make_gather_scatter_view
+// CHECK: tt.load
+// CHECK-COUNT-2: tt.store
+tt.func @wrong_compact_sum(%p: !tt.ptr<f32>, %bits: tensor<8xi1>, %tail: tensor<8xi1>) {
+  %one = arith.constant dense<-1> : tensor<8xi32>
+  %x = arith.extui %bits : tensor<8xi1> to tensor<8xi32>
+  %s = "tt.scan"(%x) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%a: i32, %b: i32):
+    %sum = arith.addi %b, %b : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<8xi32>) -> tensor<8xi32>
+  %idx = arith.addi %one, %s : tensor<8xi32>
+  %m = arith.andi %bits, %tail : tensor<8xi1>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %idx : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+  %v = tt.load %ptr, %m : tensor<8x!tt.ptr<f32>>
+  tt.store %ptr, %v, %m : tensor<8x!tt.ptr<f32>>
+  tt.store %ptr, %v, %tail : tensor<8x!tt.ptr<f32>>
+  tt.return
+}
+
 // CHECK-LABEL: @rotate
 // CHECK: tv.make_gather_scatter_view
 // CHECK: tv.view_load
@@ -409,4 +456,27 @@ tt.func @search(%p: !tt.ptr<i32>, %n: i32, %steps: i32, %tail: tensor<8xi1>) -> 
     scf.yield %l, %h : tensor<8xi32>, tensor<8xi32>
   }
   tt.return %s#0 : tensor<8xi32>
+}
+
+// A dense vector used by a dot epilogue must remain sliceable by sub-block
+// tiling. An independent vector load of the same shape is still eligible.
+// CHECK-LABEL: @dot_epilogue
+// CHECK: tt.load
+// CHECK: tv.view_load
+// CHECK: tt.dot
+// CHECK: tt.broadcast
+tt.func @dot_epilogue(%p: !tt.ptr<f32>, %q: !tt.ptr<f32>, %a: tensor<16x32xf16>, %b: tensor<32x16xf16>) -> (tensor<16x16xf32>, tensor<16xf32>) {
+  %lane = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %lane : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+  %inp = tt.load %ptr : tensor<16x!tt.ptr<f32>>
+  %other = tt.splat %q : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+  %ptr2 = tt.addptr %other, %lane : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+  %copy = tt.load %ptr2 : tensor<16x!tt.ptr<f32>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %dot = tt.dot %a, %b, %zero : tensor<16x32xf16> * tensor<32x16xf16> -> tensor<16x16xf32>
+  %col = tt.expand_dims %inp {axis = 1 : i32} : tensor<16xf32> -> tensor<16x1xf32>
+  %bias = tt.broadcast %col : tensor<16x1xf32> -> tensor<16x16xf32>
+  %sum = arith.addf %bias, %dot : tensor<16x16xf32>
+  tt.return %sum, %copy : tensor<16x16xf32>, tensor<16xf32>
 }
